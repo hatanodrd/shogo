@@ -1,5 +1,5 @@
 // =========================================================
-// app_admin.js : 画面遷移・GAS自動同期フック・材料マスター・OCR検査ステップ統合版
+// app_admin.js : 画面遷移・GAS保存時限定同期・材料マスター(最新N枚削除対応)・OCR検査ステップ統合版
 // =========================================================
 window.adminActivePart = '';
 window.adminStepsData = [];
@@ -34,7 +34,7 @@ async function initializeAppAdmin() {
   await updateProfileDropdowns();
   await updateMaterialMasterDropdowns();
 
-  // ★ 起動時にGASクラウド自動同期が有効なら最新マスタを自動受信 ★
+  // 起動時にGASクラウド自動同期が有効なら最新マスタを自動受信
   if (typeof gasSyncConfig !== 'undefined' && gasSyncConfig.url && gasSyncConfig.autoSyncOnStart) {
     syncFromGasCloud(true);
   }
@@ -122,8 +122,7 @@ function hookCsvBuilderPreservingCustomSteps() {
       if (window.adminActivePart && stored[window.adminActivePart]) {
         await loadAdminProfile(window.adminActivePart);
       }
-      if (typeof triggerAutoPushToGas === 'function') triggerAutoPushToGas();
-      alert(`CSV連携完了：${updatedCount} 品番の照合ステップを自動生成・更新しました（手動追加したAI・OCRステップは保持されています）。`);
+      alert(`CSV連携完了：${updatedCount} 品番の照合ステップを端末内に反映しました。\n※クラウドへ反映する場合は「💾 この品番の設定を保存」または設定画面の「📤 今すぐクラウドへ送信」を押してください。`);
     };
     window._isCsvRebuildHooked = true;
   }
@@ -152,7 +151,6 @@ async function navigateTo(pageId) {
 
   if (pageId === 'topMenuPage' && typeof clearWorkerRegistration === 'function') {
     clearWorkerRegistration();
-    // トップ画面に戻った際、前回チェックから15秒以上経過していればクラウド更新を確認
     if (typeof gasSyncConfig !== 'undefined' && gasSyncConfig.url && gasSyncConfig.autoSyncOnStart) {
       if (Date.now() - lastGasPullCheckTime > 15000) {
         syncFromGasCloud(true);
@@ -273,7 +271,7 @@ function drawAdminCanvas() {
 }
 
 // =========================================================
-// 🥐 材料マスター登録・編集画面
+// 🥐 材料マスター登録・編集画面（パターンA：最新N枚削除対応）
 // =========================================================
 function injectMaterialMasterPageAndMenu() {
   if (!document.getElementById('btnMenuMaterialMaster')) {
@@ -306,7 +304,7 @@ function injectMaterialMasterPageAndMenu() {
     matPage.id = 'materialMasterPage';
     matPage.innerHTML = `
       <div class="nav-banner" style="background:var(--ai-light); color:var(--ai-color); border-left-color:var(--ai-color);">
-        🥐 パン屋AI 材料マスター登録・編集画面（👻半透明シルエットガイド ＆ ☁️Googleドライブ自動同期に対応）
+        🥐 パン屋AI 材料マスター登録・編集画面（👻半透明シルエットガイド ＆ ☁️保存時クラウド同期に対応）
       </div>
 
       <div class="card">
@@ -353,7 +351,7 @@ function injectMaterialMasterPageAndMenu() {
           <span style="font-size:0.82rem; font-weight:700;">✏️ 選択中の材料品番を変更:</span>
           <input type="text" id="txtRenameMaterialCode" placeholder="変更後の材料品番" style="width:170px; padding:5px 8px;">
           <span style="font-size:0.82rem; font-weight:700;">材料メモ/名称:</span>
-          <input type="text" id="txtMaterialMemo" placeholder="例: M6袋ナット / 黒ゴムパッキン" style="flex:1; min-width:160px; padding:5px 8px;" onchange="saveCurrentMaterialMaster()">
+          <input type="text" id="txtMaterialMemo" placeholder="例: M6袋ナット / 黒ゴムパッキン" style="flex:1; min-width:160px; padding:5px 8px;" onchange="saveCurrentMaterialMaster(false)">
           <button type="button" class="btn btn-primary" style="padding:5px 10px; font-size:0.8rem;" onclick="renameCurrentMaterialMaster()">品番名・メモを更新</button>
         </div>
       </div>
@@ -382,9 +380,8 @@ function injectMaterialMasterPageAndMenu() {
 
             <div class="card" style="background:#f8fafc; margin-top:auto;">
               <div style="font-size:0.82rem; color:var(--muted); line-height:1.5;">
-                💡 <strong>半透明シルエット（👻ゴーストガイド）について:</strong><br>
-                ・1枚目の良品を追加した際、自動的にその構図が「半透明シルエット」として保存されます。<br>
-                ・GASクラウド同期がONの場合、登録した良品・シルエットデータは自動的に他端末へも配信されます。
+                💡 <strong>半透明シルエット（👻ゴーストガイド）＆ クラウド保存について:</strong><br>
+                ・撮影や削除を行った後、<strong>「💾 この材料マスターの変更を保存」</strong>を押すと他端末へクラウド送信されます。
               </div>
               <div style="margin-top:10px; display:flex; justify-content:flex-end;">
                 <button type="button" class="btn btn-dark" onclick="navigateTo('adminPage')">⚙️ 製品ごとの設定画面へ移動 ➔</button>
@@ -480,7 +477,6 @@ async function importMaterialMastersFromCsvText(text) {
 
   await idbSet(MATERIAL_MASTER_KEY, materials);
   window.materialMastersCache = materials;
-  triggerAutoPushToGas();
   await clearMaterialSearch();
 
   if (firstImportedCode && materials[firstImportedCode]) {
@@ -551,7 +547,6 @@ async function resetAllMaterialMasters() {
   const fileInp = document.getElementById('fileMaterialCsv');
   if (fileInp) fileInp.value = '';
 
-  triggerAutoPushToGas();
   await updateMaterialMasterDropdowns(false);
   renderMaterialEditorPanel();
   drawMaterialCanvas();
@@ -637,7 +632,6 @@ async function createOrSwitchMaterialMaster() {
       updatedAt: new Date().toLocaleString('ja-JP')
     };
     await idbSet(MATERIAL_MASTER_KEY, materials);
-    triggerAutoPushToGas();
   }
   document.getElementById('txtNewMaterialCode').value = '';
   await clearMaterialSearch();
@@ -662,7 +656,7 @@ async function loadMaterialMaster(code) {
   drawMaterialCanvas();
 }
 
-async function saveCurrentMaterialMaster() {
+async function saveCurrentMaterialMaster(pushCloud = false) {
   if (!window.activeMaterialCode) return;
   const materials = (await idbGetRaw(MATERIAL_MASTER_KEY)) || {};
   const cur = materials[window.activeMaterialCode];
@@ -675,7 +669,9 @@ async function saveCurrentMaterialMaster() {
 
   await idbSet(MATERIAL_MASTER_KEY, materials);
   window.materialMastersCache = materials;
-  triggerAutoPushToGas();
+  if (pushCloud && typeof triggerAutoPushToGas === 'function') {
+    triggerAutoPushToGas();
+  }
   await updateMaterialMasterDropdowns(false);
 }
 
@@ -723,7 +719,6 @@ async function renameCurrentMaterialMaster() {
 
   await idbSet(MATERIAL_MASTER_KEY, materials);
   window.activeMaterialCode = newCode;
-  triggerAutoPushToGas();
   await updateMaterialMasterDropdowns(false);
   renderMaterialEditorPanel();
   drawMaterialCanvas();
@@ -740,7 +735,6 @@ async function deleteCurrentMaterialMaster() {
   await idbSet(MATERIAL_MASTER_KEY, materials);
 
   window.activeMaterialCode = '';
-  triggerAutoPushToGas();
   await updateMaterialMasterDropdowns(false);
   renderMaterialEditorPanel();
   drawMaterialCanvas();
@@ -767,6 +761,7 @@ function renderMaterialEditorPanel() {
   const sampleCnt = (mat.bakerySamples || []).length;
   const th = mat.bakeryThreshold || 80;
   const hasGhost = !!mat.ghostImage;
+  const maxDel = Math.max(1, sampleCnt);
 
   container.innerHTML = `
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; border-bottom:1px solid #e1bee7; padding-bottom:8px;">
@@ -804,6 +799,18 @@ function renderMaterialEditorPanel() {
         </button>
       </div>
 
+      <!-- ★ パターンA：最新の指定枚数(N枚)を削除するコントロール ★ -->
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; background:#fff8e1; border:1px solid #ffe082; border-radius:6px; padding:8px;">
+        <span style="font-size:0.82rem; font-weight:700; color:#e65100;">↩️ 部分削除（直近から指定枚数消去）:</span>
+        <div style="display:flex; align-items:center; gap:6px; margin-left:auto;">
+          <input type="number" id="numDeleteRecentMatCount" value="1" min="1" max="${maxDel}" style="width:65px; padding:4px; text-align:center; font-weight:700;" ${sampleCnt === 0 ? 'disabled' : ''}>
+          <span style="font-size:0.82rem;">枚</span>
+          <button type="button" class="btn btn-danger" style="padding:5px 10px; font-size:0.8rem;" onclick="deleteRecentMaterialMasterSamples()" ${sampleCnt === 0 ? 'disabled' : ''}>
+            最新の指定枚数を削除
+          </button>
+        </div>
+      </div>
+
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         <button type="button" class="btn" style="flex:1; padding:8px; font-size:0.82rem; border-color:#ce93d8; color:var(--ai-color);" onclick="updateMaterialGhostImageOnly()">
           👻 現在の映像でシルエット画像のみ更新
@@ -818,7 +825,7 @@ function renderMaterialEditorPanel() {
     </div>
 
     <button type="button" class="btn btn-success" style="padding:12px; font-size:1rem;" onclick="saveMaterialMasterExplicit()">
-      💾 この材料マスターの変更を保存
+      💾 この材料マスターの変更を保存（クラウド同期）
     </button>
   `;
 }
@@ -831,7 +838,6 @@ async function updateMaterialThreshold(val) {
   mat.updatedAt = new Date().toLocaleString('ja-JP');
   await idbSet(MATERIAL_MASTER_KEY, materials);
   window.materialMastersCache = materials;
-  triggerAutoPushToGas();
   await updateMaterialMasterDropdowns(false);
 }
 
@@ -858,7 +864,46 @@ async function captureMaterialMasterSample() {
   await idbSet(MATERIAL_MASTER_KEY, materials);
   window.materialMastersCache = materials;
   playBuzzerPattern('OK');
-  triggerAutoPushToGas();
+  await updateMaterialMasterDropdowns(false);
+  renderMaterialEditorPanel();
+  drawMaterialCanvas();
+}
+
+// ★ パターンA：最新の指定枚数（N枚）を削除する関数（残り0枚時はシルエットも自動クリア） ★
+async function deleteRecentMaterialMasterSamples() {
+  blurActiveInput();
+  if (!window.activeMaterialCode) return;
+
+  const materials = (await idbGetRaw(MATERIAL_MASTER_KEY)) || {};
+  const mat = materials[window.activeMaterialCode];
+  if (!mat || !mat.bakerySamples || mat.bakerySamples.length === 0) {
+    return alert('削除できる良品データがありません。');
+  }
+
+  const total = mat.bakerySamples.length;
+  const inp = document.getElementById('numDeleteRecentMatCount');
+  const delCount = Math.max(1, parseInt(inp?.value, 10) || 1);
+
+  if (delCount > total) {
+    return alert(`削除枚数（${delCount}枚）が現在の登録枚数（${total}枚）を超えています。`);
+  }
+
+  const remain = total - delCount;
+  const confirmMsg = remain === 0
+    ? `材料マスター [ ${window.activeMaterialCode} ] の最新 ${delCount} 枚を削除しますか？\n※残りが 0 枚になるため、シルエット画像も自動的にクリアされます。`
+    : `材料マスター [ ${window.activeMaterialCode} ] の最新 ${delCount} 枚を削除しますか？\n（現在 ${total} 枚 ➔ 削除後 ${remain} 枚）`;
+
+  if (!confirm(confirmMsg)) return;
+
+  mat.bakerySamples.splice(total - delCount, delCount);
+  if (mat.bakerySamples.length === 0) {
+    mat.ghostImage = null;
+  }
+  mat.updatedAt = new Date().toLocaleString('ja-JP');
+
+  await idbSet(MATERIAL_MASTER_KEY, materials);
+  window.materialMastersCache = materials;
+  playBuzzerPattern('OK');
   await updateMaterialMasterDropdowns(false);
   renderMaterialEditorPanel();
   drawMaterialCanvas();
@@ -879,7 +924,6 @@ async function updateMaterialGhostImageOnly() {
     await idbSet(MATERIAL_MASTER_KEY, materials);
     window.materialMastersCache = materials;
     playBuzzerPattern('OK');
-    triggerAutoPushToGas();
     await updateMaterialMasterDropdowns(false);
     renderMaterialEditorPanel();
     drawMaterialCanvas();
@@ -899,7 +943,6 @@ async function clearMaterialMasterSamples() {
 
   await idbSet(MATERIAL_MASTER_KEY, materials);
   window.materialMastersCache = materials;
-  triggerAutoPushToGas();
   await updateMaterialMasterDropdowns(false);
   renderMaterialEditorPanel();
   drawMaterialCanvas();
@@ -953,8 +996,9 @@ async function testCurrentMaterialMasterLive() {
 async function saveMaterialMasterExplicit() {
   blurActiveInput();
   if (!window.activeMaterialCode) return alert('材料品番を選択してください');
-  await saveCurrentMaterialMaster();
-  alert(`材料マスター [ ${window.activeMaterialCode} ] を保存しました。\nこの材料を使用している全ての製品品番に自動反映されます。`);
+  // 明示的な保存ボタン押下時のみクラウド送信を実行
+  await saveCurrentMaterialMaster(true);
+  alert(`材料マスター [ ${window.activeMaterialCode} ] を保存し、クラウド同期を予約しました。\nこの材料を使用している全ての製品品番に自動反映されます。`);
 }
 
 function drawMaterialCanvas() {
@@ -992,7 +1036,7 @@ async function setMaterialFullFrame() {}
 async function nudgeMaterialRoi() {}
 
 // =========================================================
-// 🔎 管理者用：製品の品番検索 ＆ ステップ編集
+// 🔎 管理者用：製品の品番検索 ＆ ステップ編集（保存ボタン時のみクラウド送信）
 // =========================================================
 function injectAdminPartSearchUI() {
   const aSel = document.getElementById('selAdminProfile');
@@ -1123,7 +1167,6 @@ async function createOrSwitchAdminProfile() {
       }]
     };
     await idbSet(STORAGE_KEY, stored);
-    triggerAutoPushToGas();
   }
   document.getElementById('txtNewProfileName').value = '';
   await clearAdminPartSearch();
@@ -1143,20 +1186,24 @@ async function loadAdminProfile(partNo) {
   drawAdminCanvas();
 }
 
+// ★ ステップ編集時のローカル保存（クラウドへは送信しない） ★
 async function autoSaveAdminProfile() {
   if (!window.adminActivePart) return;
   const stored = (await idbGetRaw(STORAGE_KEY)) || {};
   stored[window.adminActivePart] = { stepsData: window.adminStepsData };
   await idbSet(STORAGE_KEY, stored);
-  triggerAutoPushToGas();
   await updateProfileDropdowns(false);
 }
 
+// ★ 「💾 この品番の設定を保存」ボタンを押したときのみクラウド送信を実行 ★
 async function saveCurrentAdminProfileExplicit() {
   blurActiveInput();
   if (!window.adminActivePart) return alert('品番を選択してください');
   await autoSaveAdminProfile();
-  alert(`品番 [ ${window.adminActivePart} ] の検査ステップ設定を保存しました。`);
+  if (typeof triggerAutoPushToGas === 'function') {
+    triggerAutoPushToGas();
+  }
+  alert(`品番 [ ${window.adminActivePart} ] の検査ステップ設定を保存し、クラウド同期を予約しました。`);
 }
 
 async function deleteAdminProfile() {
@@ -1168,7 +1215,9 @@ async function deleteAdminProfile() {
   await idbSet(STORAGE_KEY, stored);
   window.adminActivePart = '';
   window.adminStepsData = [];
-  triggerAutoPushToGas();
+  if (typeof triggerAutoPushToGas === 'function') {
+    triggerAutoPushToGas();
+  }
   await updateProfileDropdowns(false);
   renderAdminStepsList();
 }
@@ -1479,7 +1528,6 @@ async function captureExpectedOcrFromCam(idx) {
   drawAdminCanvas();
 }
 
-// JSONバックアップ（生データ取得を使用）
 async function exportAllProfilesJson() {
   const data = {
     profiles: (await idbGetRaw(STORAGE_KEY)) || {},
@@ -1512,7 +1560,6 @@ function importAllProfilesJson(e) {
       if (obj.csvTableB) { csvTableB = obj.csvTableB; await idbSet(TABLE_B_KEY, csvTableB); }
       if (obj.qrRangeConfig) { qrRangeConfig = obj.qrRangeConfig; localStorage.setItem(QR_CONFIG_KEY, JSON.stringify(qrRangeConfig)); }
       if (obj.audioConfig) { audioConfig = obj.audioConfig; localStorage.setItem(AUDIO_CONFIG_KEY, JSON.stringify(audioConfig)); applyAudioConfigToUI(); }
-      triggerAutoPushToGas();
       await updateProfileDropdowns(false);
       await updateMaterialMasterDropdowns(false);
       alert('JSON設定データ（製品ステップ＆材料マスター含む）を復元しました。');
