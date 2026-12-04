@@ -1,5 +1,5 @@
 // =========================================================
-// config_audio.js : 定数・IndexedDB・GASクラウド/スプレッドシート自動同期・文字同一視・シルエット・音声制御
+// config_audio.js : 定数・IndexedDB・GASクラウド/スプレッドシート自動同期(JSONPフォールバック付)・文字同一視・シルエット・音声制御
 // =========================================================
 const DB_NAME = 'pokayoke_idb_v1';
 const DB_STORE = 'app_data';
@@ -221,6 +221,47 @@ function saveGasSyncSettings(testConnection = false) {
   }
 }
 
+// fetch通信がブロックされるAndroid端末向け：JSONP(<script>タグ)フォールバック受信
+function fetchJsonViaJsonp(baseUrl, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const cbName = '__pokayokeGasCb_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+    const script = document.createElement('script');
+    let settled = false;
+
+    const cleanup = () => {
+      if (script.parentNode) script.parentNode.removeChild(script);
+      try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('JSONPタイムアウト（GAS側がJSONP未対応か通信遮断されています）'));
+    }, timeoutMs);
+
+    window[cbName] = (data) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve(data);
+    };
+
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      reject(new Error('JSONPスクリプト読込エラー'));
+    };
+
+    const sep = baseUrl.includes('?') ? '&' : '?';
+    script.src = `${baseUrl}${sep}callback=${encodeURIComponent(cbName)}&t=${Date.now()}`;
+    document.head.appendChild(script);
+  });
+}
+
 // クラウド（Googleドライブ ＋ スプレッドシート）から最新データを取得してローカルへ反映
 async function syncFromGasCloud(silent = true) {
   if (!gasSyncConfig.url) {
@@ -232,11 +273,26 @@ async function syncFromGasCloud(silent = true) {
   if (!silent) showSyncToastBanner('☁️ Googleドライブから最新データを確認中...', 'info');
 
   try {
-    const fetchUrl = gasSyncConfig.url + (gasSyncConfig.url.includes('?') ? '&' : '?') + 't=' + Date.now();
-    const res = await fetch(fetchUrl, { method: 'GET', redirect: 'follow' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    let obj = null;
+    let usedJsonp = false;
 
-    const obj = await res.json();
+    try {
+      const fetchUrl = gasSyncConfig.url + (gasSyncConfig.url.includes('?') ? '&' : '?') + 't=' + Date.now();
+      const res = await fetch(fetchUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer'
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      obj = await res.json();
+    } catch (fetchErr) {
+      // Android固有のCORSリダイレクト遮断などでfetchが失敗した場合はJSONP方式へ自動切替
+      console.warn('Standard fetch blocked, falling back to JSONP:', fetchErr);
+      obj = await fetchJsonViaJsonp(gasSyncConfig.url);
+      usedJsonp = true;
+    }
+
     if (!obj || obj.status === 'empty') {
       const msg = `接続成功（クラウド上にまだデータがありません） [${new Date().toLocaleTimeString('ja-JP')}]`;
       updateGasSyncStatusUI(msg, false);
@@ -282,7 +338,8 @@ async function syncFromGasCloud(silent = true) {
       gasSyncConfig.lastRemoteTimestamp = remoteTs;
     }
     const nowStr = obj.updatedAtStr || new Date().toLocaleString('ja-JP');
-    updateGasSyncStatusUI(`✅ 同期完了 (${nowStr} 更新分を受信)`, false);
+    const modeTag = usedJsonp ? ' [互換モード]' : '';
+    updateGasSyncStatusUI(`✅ 同期完了 (${nowStr} 更新分を受信)${modeTag}`, false);
 
     if (typeof updateProfileDropdowns === 'function') await updateProfileDropdowns(false);
     if (typeof updateMaterialMasterDropdowns === 'function') await updateMaterialMasterDropdowns(false);
@@ -296,14 +353,14 @@ async function syncFromGasCloud(silent = true) {
     showSyncToastBanner(`☁️ クラウドから最新マスタを受信しました (${nowStr})`, 'ok');
     if (!silent) {
       playBuzzerPattern('OK');
-      alert(`☁️ Googleドライブから最新データの同期が完了しました！\n更新日時: ${nowStr}`);
+      alert(`☁️ Googleドライブから最新データの同期が完了しました！\n更新日時: ${nowStr}${modeTag}`);
     }
     return true;
   } catch (err) {
     console.warn('GAS Sync Pull Error:', err);
     updateGasSyncStatusUI(`⚠️ 受信エラー: ${err.message}`, true);
     if (!silent) {
-      alert(`Googleドライブからの同期に失敗しました。\nURLとGASの「アクセスできるユーザー：全員」設定を確認してください。\n詳細: ${err.message}`);
+      alert(`Googleドライブからの同期に失敗しました。\nURLとGASの「アクセスできるユーザー：全員」および新バージョンデプロイを確認してください。\n詳細: ${err.message}`);
     }
     return false;
   }
@@ -398,7 +455,9 @@ async function pushToGasCloud(silent = true) {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify(payload),
-      redirect: 'follow'
+      redirect: 'follow',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer'
     });
 
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
