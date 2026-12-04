@@ -1,5 +1,5 @@
 // =========================================================
-// config_audio.js : 定数・IndexedDB・GASクラウド自動同期・文字同一視・シルエット・音声制御
+// config_audio.js : 定数・IndexedDB・GASクラウド/スプレッドシート自動同期・文字同一視・シルエット・音声制御
 // =========================================================
 const DB_NAME = 'pokayoke_idb_v1';
 const DB_STORE = 'app_data';
@@ -38,7 +38,7 @@ let ghostGuideConfig = {
   opacity: 35
 };
 
-// ★ Google Apps Script (GAS) クラウド自動同期設定 ★
+// Google Apps Script (GAS) クラウド自動同期設定
 let gasSyncConfig = {
   url: '',
   autoSyncOnStart: true,
@@ -154,7 +154,7 @@ function blurActiveInput() {
 }
 
 // =========================================================
-// ☁️ Google Apps Script (GAS) クラウド自動同期エンジン
+// ☁️ Google Apps Script (GAS) クラウド ＆ スプレッドシート自動同期エンジン
 // =========================================================
 function showSyncToastBanner(message, type = 'info') {
   let toast = document.getElementById('gasSyncToastBanner');
@@ -221,7 +221,7 @@ function saveGasSyncSettings(testConnection = false) {
   }
 }
 
-// クラウド（Googleドライブ）から最新データを取得してローカルへ反映
+// クラウド（Googleドライブ ＋ スプレッドシート）から最新データを取得してローカルへ反映
 async function syncFromGasCloud(silent = true) {
   if (!gasSyncConfig.url) {
     if (!silent) alert('先にGoogle Apps ScriptのウェブアプリURLを入力してください。');
@@ -247,7 +247,7 @@ async function syncFromGasCloud(silent = true) {
     const remoteTs = Number(obj.syncTimestamp || 0);
     const localTs = Number(gasSyncConfig.lastRemoteTimestamp || 0);
 
-    // silent（自動同期）時は、クラウド側が新しい場合のみ上書きする
+    // silent（自動同期）時は、クラウドまたはスプレッドシートが更新された場合のみ上書きする
     if (silent && remoteTs > 0 && remoteTs <= localTs) {
       updateGasSyncStatusUI(`最新状態と同期済み (${obj.updatedAtStr || new Date().toLocaleTimeString('ja-JP')})`, false);
       return true;
@@ -260,6 +260,12 @@ async function syncFromGasCloud(silent = true) {
     }
     if (obj.csvTableA) { csvTableA = obj.csvTableA; await idbSet(TABLE_A_KEY, csvTableA); }
     if (obj.csvTableB) { csvTableB = obj.csvTableB; await idbSet(TABLE_B_KEY, csvTableB); }
+
+    // スプレッドシート連携有効時はAの表・Bの表から箱ステップを自動生成（手動AI・OCRステップは保持）
+    if (obj.fromSpreadsheet && (obj.csvTableA || obj.csvTableB)) {
+      await rebuildStepsFromSyncedTables();
+    }
+
     if (obj.qrRangeConfig) {
       qrRangeConfig = obj.qrRangeConfig;
       localStorage.setItem(QR_CONFIG_KEY, JSON.stringify(qrRangeConfig));
@@ -301,6 +307,67 @@ async function syncFromGasCloud(silent = true) {
     }
     return false;
   }
+}
+
+// スプレッドシート受信データから箱ステップを自動構築（アラートなしでサイレント実行）
+async function rebuildStepsFromSyncedTables() {
+  const storedProfiles = (await idbGetRaw(STORAGE_KEY)) || {};
+  const allParts = new Set([...Object.keys(csvTableA || {}), ...Object.keys(csvTableB || {})]);
+  const ignoreTokens = ['-', '―', '－', 'ー', 'なし', '無', '不要', '0', 'NONE', 'N/A', 'NA', '×'];
+  const isValidRef = (r) => {
+    const s = normalizeCodeString(r || '');
+    return s !== '' && !ignoreTokens.includes(s);
+  };
+
+  allParts.forEach(partNo => {
+    const rawCodes = csvTableA[partNo] || [];
+    const codesFromBottom = rawCodes.slice().reverse();
+    const bInfo = csvTableB[partNo];
+    let csvSteps = [];
+
+    if (bInfo) {
+      const activeBoxes = [
+        { name: '外箱', ref: bInfo.outerRef },
+        { name: '内箱', ref: bInfo.innerRef },
+        { name: '小箱', ref: bInfo.smallRef }
+      ].filter(b => isValidRef(b.ref));
+
+      if (activeBoxes.length > 0 && codesFromBottom.length > 0) {
+        if (codesFromBottom.length === 1) {
+          csvSteps = activeBoxes.map(b => ({
+            name: b.name, type: 'BARCODE', fromCsv: true, refName: b.ref || '',
+            isFullFrame: true, x: 0, y: 0, w: 640, h: 480, baseW: 640, baseH: 480,
+            bakerySamples: [], bakeryThreshold: 80, expectedBarcode: codesFromBottom[0],
+            expectedOcrText: '', ocrMatchMode: 'EXACT'
+          }));
+        } else {
+          csvSteps = activeBoxes.map((b, idx) => ({
+            name: b.name, type: 'BARCODE', fromCsv: true, refName: b.ref || '',
+            isFullFrame: true, x: 0, y: 0, w: 640, h: 480, baseW: 640, baseH: 480,
+            bakerySamples: [], bakeryThreshold: 80,
+            expectedBarcode: codesFromBottom[Math.min(idx, codesFromBottom.length - 1)],
+            expectedOcrText: '', ocrMatchMode: 'EXACT'
+          }));
+        }
+      }
+    } else if (codesFromBottom.length > 0) {
+      csvSteps = codesFromBottom.slice(0, 3).map((c, idx) => ({
+        name: BOX_NAMES[idx] || `コード ${idx + 1}`, type: 'BARCODE', fromCsv: true, refName: '',
+        isFullFrame: true, x: 0, y: 0, w: 640, h: 480, baseW: 640, baseH: 480,
+        bakerySamples: [], bakeryThreshold: 80, expectedBarcode: c,
+        expectedOcrText: '', ocrMatchMode: 'EXACT'
+      }));
+    }
+
+    const existingSteps = (storedProfiles[partNo] && storedProfiles[partNo].stepsData) ? storedProfiles[partNo].stepsData : [];
+    const customSteps = existingSteps.filter(s => !s.fromCsv);
+
+    if (csvSteps.length > 0 || customSteps.length > 0) {
+      storedProfiles[partNo] = { stepsData: [...csvSteps, ...customSteps] };
+    }
+  });
+
+  await idbSet(STORAGE_KEY, storedProfiles);
 }
 
 // 現在の全データをクラウド（Googleドライブ）へアップロード
@@ -605,7 +672,7 @@ function injectCustomAdminSettingsUI() {
     titleEl.textContent = '③ システム共通・読取ルール設定（QR桁数 ／ 文字同一視 ／ OCR初期値 ／ 👻半透明シルエット）';
   }
 
-  // ★ Googleドライブ (GAS) マルチデバイス自動同期設定カードを挿入 ★
+  // Googleドライブ (GAS) マルチデバイス自動同期設定カードを挿入
   if (!document.getElementById('gasCloudSyncCard')) {
     const syncCard = document.createElement('div');
     syncCard.id = 'gasCloudSyncCard';
