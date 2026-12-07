@@ -1,5 +1,5 @@
 // =========================================================
-// config_audio.js : 定数・IndexedDB・GASクラウド同期(JSONP/実績ログ自動送信付)・文字同一視・シルエット・音声制御
+// config_audio.js : 定数・IndexedDB・GASクラウド同期(品番保存時のみ自動送信・A/B表自動展開・JSONP・実績ログ付)・音声制御
 // =========================================================
 const DB_NAME = 'pokayoke_idb_v1';
 const DB_STORE = 'app_data';
@@ -271,11 +271,10 @@ async function syncFromGasCloud(silent = true) {
     return false;
   }
 
-  // 未送信の検査実績ログがあれば同時に送信キューを処理
   flushPendingInspectionLogsToGas();
 
   lastGasPullCheckTime = Date.now();
-  if (!silent) showSyncToastBanner('☁️ Googleドライブから最新データを確認中...', 'info');
+  if (!silent) showSyncToastBanner('☁️ Googleドライブ・スプレッドシートから最新データを確認中...', 'info');
 
   try {
     let obj = null;
@@ -292,7 +291,6 @@ async function syncFromGasCloud(silent = true) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       obj = await res.json();
     } catch (fetchErr) {
-      // Android固有のCORSリダイレクト遮断などでfetchが失敗した場合はJSONP方式へ自動切替
       console.warn('Standard fetch blocked, falling back to JSONP:', fetchErr);
       obj = await fetchJsonViaJsonp(gasSyncConfig.url);
       usedJsonp = true;
@@ -301,15 +299,16 @@ async function syncFromGasCloud(silent = true) {
     if (!obj || obj.status === 'empty') {
       const msg = `接続成功（クラウド上にまだデータがありません） [${new Date().toLocaleTimeString('ja-JP')}]`;
       updateGasSyncStatusUI(msg, false);
-      if (!silent) alert('Google Apps Scriptへの接続に成功しました！\nまだGoogleドライブにデータが保存されていないため、「📤 今すぐクラウドへ送信」を押して初期データをアップロードしてください。');
+      if (!silent) alert('Google Apps Scriptへの接続に成功しました！\nまだデータが保存されていないため、スプレッドシートへAの表・Bの表を入力するか、品番設定を保存してください。');
       return true;
     }
 
     const remoteTs = Number(obj.syncTimestamp || 0);
     const localTs = Number(gasSyncConfig.lastRemoteTimestamp || 0);
+    const hasLocalTables = (csvTableA && Object.keys(csvTableA).length > 0) || (csvTableB && Object.keys(csvTableB).length > 0);
 
-    // silent（自動同期）時は、クラウドまたはスプレッドシートが更新された場合のみ上書きする
-    if (silent && remoteTs > 0 && remoteTs <= localTs) {
+    // silent（自動同期）時は更新がある場合のみ上書き（ただしローカルA/B表が空なら必ず取り込む）
+    if (silent && remoteTs > 0 && remoteTs <= localTs && (!obj.fromSpreadsheet || hasLocalTables)) {
       updateGasSyncStatusUI(`最新状態と同期済み (${obj.updatedAtStr || new Date().toLocaleTimeString('ja-JP')})`, false);
       return true;
     }
@@ -319,12 +318,19 @@ async function syncFromGasCloud(silent = true) {
       await idbSet(MATERIAL_MASTER_KEY, obj.materialMasters);
       window.materialMastersCache = obj.materialMasters;
     }
-    if (obj.csvTableA) { csvTableA = obj.csvTableA; await idbSet(TABLE_A_KEY, csvTableA); }
-    if (obj.csvTableB) { csvTableB = obj.csvTableB; await idbSet(TABLE_B_KEY, csvTableB); }
+    if (obj.csvTableA) {
+      csvTableA = obj.csvTableA;
+      await idbSet(TABLE_A_KEY, csvTableA);
+    }
+    if (obj.csvTableB) {
+      csvTableB = obj.csvTableB;
+      await idbSet(TABLE_B_KEY, csvTableB);
+    }
 
-    // スプレッドシート連携有効時はAの表・Bの表から箱ステップを自動生成（手動AI・OCRステップは保持）
+    // スプレッドシートのAの表・Bの表から箱ステップを自動生成（手動AI・OCRステップは保持）
+    let rebuiltCount = 0;
     if (obj.fromSpreadsheet && (obj.csvTableA || obj.csvTableB)) {
-      await rebuildStepsFromSyncedTables();
+      rebuiltCount = await rebuildStepsFromSyncedTables();
     }
 
     if (obj.qrRangeConfig) {
@@ -344,7 +350,9 @@ async function syncFromGasCloud(silent = true) {
     }
     const nowStr = obj.updatedAtStr || new Date().toLocaleString('ja-JP');
     const modeTag = usedJsonp ? ' [互換モード]' : '';
-    updateGasSyncStatusUI(`✅ 同期完了 (${nowStr} 更新分を受信)${modeTag}`, false);
+    const countA = Object.keys(csvTableA || {}).length;
+    const countB = Object.keys(csvTableB || {}).length;
+    updateGasSyncStatusUI(`✅ 同期完了 (${nowStr} / A表:${countA}件・B表:${countB}件)${modeTag}`, false);
 
     if (typeof updateProfileDropdowns === 'function') await updateProfileDropdowns(false);
     if (typeof updateMaterialMasterDropdowns === 'function') await updateMaterialMasterDropdowns(false);
@@ -355,10 +363,14 @@ async function syncFromGasCloud(silent = true) {
       await loadMaterialMaster(window.activeMaterialCode);
     }
 
-    showSyncToastBanner(`☁️ クラウドから最新マスタを受信しました (${nowStr})`, 'ok');
+    showSyncToastBanner(`☁️ クラウドから最新マスタを受信しました (A表:${countA}件 / B表:${countB}件)`, 'ok');
     if (!silent) {
       playBuzzerPattern('OK');
-      alert(`☁️ Googleドライブから最新データの同期が完了しました！\n更新日時: ${nowStr}${modeTag}`);
+      alert(
+        `☁️ Googleドライブ・スプレッドシートから同期が完了しました！\n` +
+        `・更新日時: ${nowStr}${modeTag}\n` +
+        `・Aの表: ${countA} 品番 ／ Bの表: ${countB} 品番（生成ステップ品番: ${rebuiltCount} 件）`
+      );
     }
     return true;
   } catch (err) {
@@ -371,7 +383,7 @@ async function syncFromGasCloud(silent = true) {
   }
 }
 
-// スプレッドシート受信データから箱ステップを自動構築（アラートなしでサイレント実行）
+// スプレッドシート受信データ（Aの表・Bの表）から箱ステップを自動構築
 async function rebuildStepsFromSyncedTables() {
   const storedProfiles = (await idbGetRaw(STORAGE_KEY)) || {};
   const allParts = new Set([...Object.keys(csvTableA || {}), ...Object.keys(csvTableB || {})]);
@@ -381,10 +393,40 @@ async function rebuildStepsFromSyncedTables() {
     return s !== '' && !ignoreTokens.includes(s);
   };
 
+  const findTableRecord = (mapObj, partNo) => {
+    if (!mapObj || !partNo) return null;
+    if (mapObj[partNo]) return mapObj[partNo];
+    const targetUni = unifyAmbiguousCharsKey(partNo);
+    const keys = Object.keys(mapObj);
+    for (let i = 0; i < keys.length; i++) {
+      if (unifyAmbiguousCharsKey(keys[i]) === targetUni) {
+        return mapObj[keys[i]];
+      }
+    }
+    return null;
+  };
+
+  const makeStep = (boxName, codeVal, refText) => ({
+    name: boxName,
+    type: 'BARCODE',
+    fromCsv: true,
+    refName: refText || '',
+    isFullFrame: true,
+    x: 0, y: 0, w: 640, h: 480,
+    baseW: 640, baseH: 480,
+    bakerySamples: [],
+    bakeryThreshold: 80,
+    expectedBarcode: codeVal,
+    expectedOcrText: '',
+    ocrMatchMode: 'EXACT'
+  });
+
+  let updatedCount = 0;
+
   allParts.forEach(partNo => {
-    const rawCodes = csvTableA[partNo] || [];
+    const rawCodes = findTableRecord(csvTableA, partNo) || [];
     const codesFromBottom = rawCodes.slice().reverse();
-    const bInfo = csvTableB[partNo];
+    const bInfo = findTableRecord(csvTableB, partNo);
     let csvSteps = [];
 
     if (bInfo) {
@@ -395,30 +437,29 @@ async function rebuildStepsFromSyncedTables() {
       ].filter(b => isValidRef(b.ref));
 
       if (activeBoxes.length > 0 && codesFromBottom.length > 0) {
-        if (codesFromBottom.length === 1) {
-          csvSteps = activeBoxes.map(b => ({
-            name: b.name, type: 'BARCODE', fromCsv: true, refName: b.ref || '',
-            isFullFrame: true, x: 0, y: 0, w: 640, h: 480, baseW: 640, baseH: 480,
-            bakerySamples: [], bakeryThreshold: 80, expectedBarcode: codesFromBottom[0],
-            expectedOcrText: '', ocrMatchMode: 'EXACT'
-          }));
+        const uniqueRefs = [];
+        activeBoxes.forEach(b => {
+          if (!uniqueRefs.includes(b.ref)) uniqueRefs.push(b.ref);
+        });
+
+        if (codesFromBottom.length === activeBoxes.length) {
+          csvSteps = activeBoxes.map((b, idx) => makeStep(b.name, codesFromBottom[idx], b.ref));
+        } else if (codesFromBottom.length === uniqueRefs.length) {
+          const refCodeMap = {};
+          uniqueRefs.forEach((rStr, idx) => { refCodeMap[rStr] = codesFromBottom[idx]; });
+          csvSteps = activeBoxes.map(b => makeStep(b.name, refCodeMap[b.ref], b.ref));
+        } else if (codesFromBottom.length === 1) {
+          csvSteps = activeBoxes.map(b => makeStep(b.name, codesFromBottom[0], b.ref));
         } else {
-          csvSteps = activeBoxes.map((b, idx) => ({
-            name: b.name, type: 'BARCODE', fromCsv: true, refName: b.ref || '',
-            isFullFrame: true, x: 0, y: 0, w: 640, h: 480, baseW: 640, baseH: 480,
-            bakerySamples: [], bakeryThreshold: 80,
-            expectedBarcode: codesFromBottom[Math.min(idx, codesFromBottom.length - 1)],
-            expectedOcrText: '', ocrMatchMode: 'EXACT'
-          }));
+          csvSteps = activeBoxes.map((b, idx) =>
+            makeStep(b.name, codesFromBottom[Math.min(idx, codesFromBottom.length - 1)], b.ref)
+          );
         }
       }
     } else if (codesFromBottom.length > 0) {
-      csvSteps = codesFromBottom.slice(0, 3).map((c, idx) => ({
-        name: BOX_NAMES[idx] || `コード ${idx + 1}`, type: 'BARCODE', fromCsv: true, refName: '',
-        isFullFrame: true, x: 0, y: 0, w: 640, h: 480, baseW: 640, baseH: 480,
-        bakerySamples: [], bakeryThreshold: 80, expectedBarcode: c,
-        expectedOcrText: '', ocrMatchMode: 'EXACT'
-      }));
+      csvSteps = codesFromBottom.slice(0, 3).map((c, idx) =>
+        makeStep(BOX_NAMES[idx] || `コード ${idx + 1}`, c, '')
+      );
     }
 
     const existingSteps = (storedProfiles[partNo] && storedProfiles[partNo].stepsData) ? storedProfiles[partNo].stepsData : [];
@@ -426,10 +467,12 @@ async function rebuildStepsFromSyncedTables() {
 
     if (csvSteps.length > 0 || customSteps.length > 0) {
       storedProfiles[partNo] = { stepsData: [...csvSteps, ...customSteps] };
+      updatedCount++;
     }
   });
 
   await idbSet(STORAGE_KEY, storedProfiles);
+  return updatedCount;
 }
 
 // 現在の全データをクラウド（Googleドライブ）へアップロード
@@ -455,7 +498,6 @@ async function pushToGasCloud(silent = true) {
       audioConfig
     };
 
-    // GASのCORSプリフライトを回避するため text/plain でPOST送信
     const res = await fetch(gasSyncConfig.url, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -470,7 +512,7 @@ async function pushToGasCloud(silent = true) {
     if (result && result.status === 'ok') {
       gasSyncConfig.lastRemoteTimestamp = syncTs;
       updateGasSyncStatusUI(`✅ クラウド保存完了 (${updatedStr})`, false);
-      showSyncToastBanner(`☁️ Googleドライブへ自動保存しました (${updatedStr})`, 'ok');
+      showSyncToastBanner(`☁️ Googleドライブへ保存しました (${updatedStr})`, 'ok');
       if (!silent) {
         playBuzzerPattern('OK');
         alert(`☁️ 現在の全マスター・設定をGoogleドライブへ送信しました！\n他デバイスでも自動的に最新データが読み込まれます。`);
@@ -489,13 +531,40 @@ async function pushToGasCloud(silent = true) {
   }
 }
 
-// 保存操作時のデバウンス自動送信トリガー（連続操作を1.2秒にまとめて1回送信）
-function triggerAutoPushToGas() {
+// ★ 「品番設定を保存」ボタンが押されたときのみクラウド送信を実行する厳格制御 ★
+let allowPartSavePush = false;
+function triggerAutoPushToGas(explicitFromPartSave = false) {
   if (!gasSyncConfig.url || !gasSyncConfig.autoPushOnSave) return;
+
+  // 呼び出し元が「品番設定保存（saveCurrentAdminProfileExplicit）」でない場合は自動送信しない
+  const stack = (new Error()).stack || '';
+  const isPartSaveCaller = explicitFromPartSave === true || allowPartSavePush || stack.includes('saveCurrentAdminProfileExplicit');
+  if (!isPartSaveCaller) {
+    return;
+  }
+
   clearTimeout(gasAutoPushTimer);
   gasAutoPushTimer = setTimeout(() => {
     pushToGasCloud(true);
-  }, 1200);
+  }, 500);
+}
+
+// app_admin.js の「💾 この品番の設定を保存」ボタン実行時のみ自動送信フラグを有効化
+function hookExplicitPartSaveButton() {
+  if (typeof window.saveCurrentAdminProfileExplicit === 'function' && !window._isPartSaveHooked) {
+    const origSave = window.saveCurrentAdminProfileExplicit;
+    window.saveCurrentAdminProfileExplicit = async function(...args) {
+      allowPartSavePush = true;
+      try {
+        const res = await origSave.apply(this, args);
+        triggerAutoPushToGas(true);
+        return res;
+      } finally {
+        allowPartSavePush = false;
+      }
+    };
+    window._isPartSaveHooked = true;
+  }
 }
 
 // =========================================================
@@ -747,7 +816,7 @@ function injectCustomAdminSettingsUI() {
         ☁️ Googleドライブ（GAS）マルチデバイス自動同期 ＆ 実績ログ自動送信設定
       </div>
       <p style="font-size:0.82rem; color:var(--muted); margin-bottom:8px;">
-        発行した Google Apps Script のウェブアプリURL（<code>https://script.google.com/macros/s/.../exec</code>）を登録すると、複数端末間で<strong>材料マスター・製品ステップが自動同期</strong>され、<strong>検査OK/NG結果もスプレッドシートへ自動記録</strong>されます。
+        発行した Google Apps Script のウェブアプリURL（<code>https://script.google.com/macros/s/.../exec</code>）を登録すると、スプレッドシートの<strong>Aの表・Bの表・マスターが自動受信</strong>され、<strong>検査OK/NG結果も自動記録</strong>されます。
       </p>
 
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
@@ -760,7 +829,7 @@ function injectCustomAdminSettingsUI() {
           <input type="checkbox" id="chkGasAutoStart" checked onchange="saveGasSyncSettings(false)"> 起動時・トップ復帰時に自動で最新データを受信
         </label>
         <label style="display:flex; align-items:center; gap:5px; font-weight:700; cursor:pointer;">
-          <input type="checkbox" id="chkGasAutoPush" checked onchange="saveGasSyncSettings(false)"> マスター・設定の保存時に自動でクラウドへ送信
+          <input type="checkbox" id="chkGasAutoPush" checked onchange="saveGasSyncSettings(false)"> 「この品番の設定を保存」を押したときのみ自動でクラウドへ送信
         </label>
       </div>
 
@@ -1098,6 +1167,7 @@ async function loadSavedConfigs() {
   injectWorkerModalUI();
   injectCustomAdminSettingsUI();
   hookPartOcrScannerStart();
+  hookExplicitPartSaveButton();
   initSpeechVoices();
   flushPendingInspectionLogsToGas();
 }
@@ -1170,6 +1240,7 @@ function onAudioSliderChange() {
   saveAudioSettings();
 }
 
+// ローカル端末のみ保存（ここではクラウドへ自動送信しない）
 function saveAudioSettings() {
   audioConfig.voiceURI = document.getElementById('selVoiceURI')?.value || '';
   audioConfig.rate = parseFloat(document.getElementById('rngVoiceRate')?.value) || 1.15;
@@ -1182,7 +1253,6 @@ function saveAudioSettings() {
   audioConfig.ignoreOandZero = isIgnoreOandZero;
   audioConfig.ignoreOneAndI = isIgnoreOneAndI;
   localStorage.setItem(AUDIO_CONFIG_KEY, JSON.stringify(audioConfig));
-  triggerAutoPushToGas();
 }
 
 function speakText(text) {
@@ -1279,6 +1349,7 @@ function applyQrSubstring(rawStr, isQrFormat) {
   return norm.substring(startIdx, endIdx);
 }
 
+// ローカル端末のみ保存（ここではクラウドへ自動送信しない）
 function saveQrRangeConfig() {
   blurActiveInput();
   const s = parseInt(document.getElementById('numQrStart').value, 10);
@@ -1288,8 +1359,7 @@ function saveQrRangeConfig() {
     end: (!isNaN(e) && e >= 1) ? e : null
   };
   localStorage.setItem(QR_CONFIG_KEY, JSON.stringify(qrRangeConfig));
-  triggerAutoPushToGas();
-  alert(`QRコード読取範囲を保存しました（開始: ${qrRangeConfig.start || '先頭'} 〜 終了: ${qrRangeConfig.end || '末尾'}）`);
+  alert(`QRコード読取範囲を保存しました（開始: ${qrRangeConfig.start || '先頭'} 〜 終了: ${qrRangeConfig.end || '末尾'}）\n※クラウドへ反映するには「この品番の設定を保存」または「今すぐクラウドへ送信」を押してください。`);
 }
 
 function resetQrRangeConfig() {
@@ -1298,7 +1368,6 @@ function resetQrRangeConfig() {
   document.getElementById('numQrStart').value = '';
   document.getElementById('numQrEnd').value = '';
   localStorage.setItem(QR_CONFIG_KEY, JSON.stringify(qrRangeConfig));
-  triggerAutoPushToGas();
   alert('QRコードの桁数設定を解除しました（全桁読取）。');
 }
 
@@ -1391,7 +1460,6 @@ async function flushPendingInspectionLogsToGas() {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     } catch (corsErr) {
-      // Android端末等でCORSリダイレクト応答がブロックされる場合は no-cors で送信実行
       await fetch(gasSyncConfig.url, {
         method: 'POST',
         mode: 'no-cors',
@@ -1400,7 +1468,6 @@ async function flushPendingInspectionLogsToGas() {
       });
     }
 
-    // 送信成功分をキューから削除
     const current = JSON.parse(localStorage.getItem(PENDING_GAS_LOGS_KEY) || '[]');
     const remaining = current.slice(batch.length);
     localStorage.setItem(PENDING_GAS_LOGS_KEY, JSON.stringify(remaining));
@@ -1411,7 +1478,6 @@ async function flushPendingInspectionLogsToGas() {
   }
 }
 
-// Wi-Fi復帰時・画面再表示時に未送信ログがあれば自動再送
 window.addEventListener('online', flushPendingInspectionLogsToGas);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
