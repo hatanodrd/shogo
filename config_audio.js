@@ -1,5 +1,5 @@
 // =========================================================
-// config_audio.js : 定数・IndexedDB・GASクラウド/スプレッドシート自動同期(JSONPフォールバック付)・文字同一視・シルエット・音声制御
+// config_audio.js : 定数・IndexedDB・GASクラウド同期(JSONP/実績ログ自動送信付)・文字同一視・シルエット・音声制御
 // =========================================================
 const DB_NAME = 'pokayoke_idb_v1';
 const DB_STORE = 'app_data';
@@ -17,6 +17,8 @@ const GHOST_CONFIG_KEY = 'pokayoke_ghost_guide_config_v5';
 const AUDIO_CONFIG_KEY = 'pokayoke_audio_config_v5';
 const GAS_SYNC_CONFIG_KEY = 'pokayoke_gas_sync_config_v5';
 const LOG_STORAGE_KEY = 'pokayoke_inspection_logs_v5';
+const PENDING_GAS_LOGS_KEY = 'pokayoke_pending_gas_logs_v5';
+const DEVICE_ID_KEY = 'pokayoke_device_id_v5';
 const BOX_NAMES = ['外箱', '内箱', '小箱'];
 
 let csvTableA = {};
@@ -200,8 +202,8 @@ function saveGasSyncSettings(testConnection = false) {
   const chkPush = document.getElementById('chkGasAutoPush');
 
   const url = (urlInp ? urlInp.value : gasSyncConfig.url).trim();
-  if (url && !url.startsWith('https://script.google.com/')) {
-    alert('Google Apps Script のウェブアプリURL（https://script.google.com/... で始まるURL）を入力してください。');
+  if (url && !url.startsWith('https://')) {
+    alert('https:// で始まる同期用URL（Google Apps Script のウェブアプリURL等）を入力してください。');
     return;
   }
 
@@ -268,6 +270,9 @@ async function syncFromGasCloud(silent = true) {
     if (!silent) alert('先にGoogle Apps ScriptのウェブアプリURLを入力してください。');
     return false;
   }
+
+  // 未送信の検査実績ログがあれば同時に送信キューを処理
+  flushPendingInspectionLogsToGas();
 
   lastGasPullCheckTime = Date.now();
   if (!silent) showSyncToastBanner('☁️ Googleドライブから最新データを確認中...', 'info');
@@ -739,10 +744,10 @@ function injectCustomAdminSettingsUI() {
     syncCard.style.border = '2px solid #90caf9';
     syncCard.innerHTML = `
       <div class="card-title" style="color:#0d47a1; border-left-color:#0d47a1;">
-        ☁️ Googleドライブ（GAS）マルチデバイス自動同期設定
+        ☁️ Googleドライブ（GAS）マルチデバイス自動同期 ＆ 実績ログ自動送信設定
       </div>
       <p style="font-size:0.82rem; color:var(--muted); margin-bottom:8px;">
-        発行した Google Apps Script のウェブアプリURL（<code>https://script.google.com/macros/s/.../exec</code>）を登録すると、複数端末間で<strong>材料マスター・製品ステップ・各種設定が自動的にクラウド同期</strong>されます。
+        発行した Google Apps Script のウェブアプリURL（<code>https://script.google.com/macros/s/.../exec</code>）を登録すると、複数端末間で<strong>材料マスター・製品ステップが自動同期</strong>され、<strong>検査OK/NG結果もスプレッドシートへ自動記録</strong>されます。
       </p>
 
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
@@ -1094,6 +1099,7 @@ async function loadSavedConfigs() {
   injectCustomAdminSettingsUI();
   hookPartOcrScannerStart();
   initSpeechVoices();
+  flushPendingInspectionLogsToGas();
 }
 
 function initSpeechVoices() {
@@ -1322,25 +1328,103 @@ function updateCounterUI() {
   document.getElementById('cntRateVal').textContent = total > 0 ? Math.round((countOK / total) * 100) + '%' : '0%';
 }
 
+// =========================================================
+// 📊 検査実績ログ記録（ローカル保存 ＆ スプレッドシート即時自動送信・オフライン再送）
+// =========================================================
+function getOrCreateDeviceId() {
+  let devId = localStorage.getItem(DEVICE_ID_KEY);
+  if (!devId) {
+    devId = 'DEV-' + Math.random().toString(36).substring(2, 6).toUpperCase();
+    localStorage.setItem(DEVICE_ID_KEY, devId);
+  }
+  return devId;
+}
+
 function recordInspectionLog(partNo, result, note) {
-  const worker = document.getElementById('lblWorker').textContent;
-  const logs = JSON.parse(localStorage.getItem(LOG_STORAGE_KEY) || '[]');
-  logs.unshift({
+  const worker = document.getElementById('lblWorker')?.textContent || '未登録';
+  const entry = {
     date: new Date().toLocaleString('ja-JP'),
+    deviceId: getOrCreateDeviceId(),
     worker,
     partNo: partNo || '未選択',
     result,
     note
-  });
+  };
+
+  // 1. 端末内ローカル履歴へ保存（CSV出力用）
+  const logs = JSON.parse(localStorage.getItem(LOG_STORAGE_KEY) || '[]');
+  logs.unshift(entry);
   localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(logs.slice(0, 1000)));
+
+  // 2. GAS未送信キューへ追加して即時送信を実行
+  if (gasSyncConfig && gasSyncConfig.url) {
+    const pending = JSON.parse(localStorage.getItem(PENDING_GAS_LOGS_KEY) || '[]');
+    pending.push(entry);
+    localStorage.setItem(PENDING_GAS_LOGS_KEY, JSON.stringify(pending.slice(-500)));
+    flushPendingInspectionLogsToGas();
+  }
 }
+
+let isFlushingGasLogs = false;
+async function flushPendingInspectionLogsToGas() {
+  if (isFlushingGasLogs || !gasSyncConfig || !gasSyncConfig.url) return;
+  const pending = JSON.parse(localStorage.getItem(PENDING_GAS_LOGS_KEY) || '[]');
+  if (pending.length === 0) return;
+
+  isFlushingGasLogs = true;
+  const batch = pending.slice();
+
+  try {
+    const bodyStr = JSON.stringify({
+      action: 'append_log',
+      logs: batch
+    });
+
+    try {
+      const res = await fetch(gasSyncConfig.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: bodyStr,
+        redirect: 'follow',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer'
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (corsErr) {
+      // Android端末等でCORSリダイレクト応答がブロックされる場合は no-cors で送信実行
+      await fetch(gasSyncConfig.url, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: bodyStr
+      });
+    }
+
+    // 送信成功分をキューから削除
+    const current = JSON.parse(localStorage.getItem(PENDING_GAS_LOGS_KEY) || '[]');
+    const remaining = current.slice(batch.length);
+    localStorage.setItem(PENDING_GAS_LOGS_KEY, JSON.stringify(remaining));
+  } catch (err) {
+    console.warn('実績ログ自動送信待機中（次回再送）:', err);
+  } finally {
+    isFlushingGasLogs = false;
+  }
+}
+
+// Wi-Fi復帰時・画面再表示時に未送信ログがあれば自動再送
+window.addEventListener('online', flushPendingInspectionLogsToGas);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    flushPendingInspectionLogsToGas();
+  }
+});
 
 function exportLogsCSV() {
   const logs = JSON.parse(localStorage.getItem(LOG_STORAGE_KEY) || '[]');
   if (logs.length === 0) return alert('出力する検査ログがありません');
-  let csv = '日時,担当者,品番,判定,詳細\r\n';
+  let csv = '日時,端末ID,担当者,品番,判定,詳細\r\n';
   logs.forEach(l => {
-    csv += `"${l.date}","${l.worker}","${l.partNo}","${l.result}","${l.note}"\r\n`;
+    csv += `"${l.date}","${l.deviceId || ''}","${l.worker}","${l.partNo}","${l.result}","${l.note}"\r\n`;
   });
   const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csv], { type: 'text/csv;charset=utf-8;' });
   const a = document.createElement('a');
