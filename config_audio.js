@@ -296,10 +296,12 @@ async function syncFromGasCloud(silent = true) {
       usedJsonp = true;
     }
 
+    const debugText = obj && obj.sheetDebugInfo ? `\n[${obj.sheetDebugInfo}]` : '';
+
     if (!obj || obj.status === 'empty') {
-      const msg = `接続成功（クラウド上にまだデータがありません） [${new Date().toLocaleTimeString('ja-JP')}]`;
+      const msg = `接続成功（データなし） [${new Date().toLocaleTimeString('ja-JP')}]`;
       updateGasSyncStatusUI(msg, false);
-      if (!silent) alert('Google Apps Scriptへの接続に成功しました！\nまだデータが保存されていないため、スプレッドシートへAの表・Bの表を入力するか、品番設定を保存してください。');
+      if (!silent) alert(`Google Apps Scriptへの接続に成功しましたが、データが空です。${debugText}`);
       return true;
     }
 
@@ -307,7 +309,7 @@ async function syncFromGasCloud(silent = true) {
     const localTs = Number(gasSyncConfig.lastRemoteTimestamp || 0);
     const hasLocalTables = (csvTableA && Object.keys(csvTableA).length > 0) || (csvTableB && Object.keys(csvTableB).length > 0);
 
-    // silent（自動同期）時は更新がある場合のみ上書き（ただしローカルA/B表が空なら必ず取り込む）
+    // 手動受信(!silent)のときはタイムスタンプに関わらず必ず最新を取り込む
     if (silent && remoteTs > 0 && remoteTs <= localTs && (!obj.fromSpreadsheet || hasLocalTables)) {
       updateGasSyncStatusUI(`最新状態と同期済み (${obj.updatedAtStr || new Date().toLocaleTimeString('ja-JP')})`, false);
       return true;
@@ -327,7 +329,7 @@ async function syncFromGasCloud(silent = true) {
       await idbSet(TABLE_B_KEY, csvTableB);
     }
 
-    // スプレッドシートのAの表・Bの表から箱ステップを自動生成（手動AI・OCRステップは保持）
+    // スプレッドシートのAの表・Bの表から箱ステップを自動生成
     let rebuiltCount = 0;
     if (obj.fromSpreadsheet && (obj.csvTableA || obj.csvTableB)) {
       rebuiltCount = await rebuildStepsFromSyncedTables();
@@ -356,8 +358,12 @@ async function syncFromGasCloud(silent = true) {
 
     if (typeof updateProfileDropdowns === 'function') await updateProfileDropdowns(false);
     if (typeof updateMaterialMasterDropdowns === 'function') await updateMaterialMasterDropdowns(false);
-    if (window.adminActivePart && typeof loadAdminProfile === 'function') {
-      await loadAdminProfile(window.adminActivePart);
+
+    // 選択中の品番、または新しく生成された最初の品番を管理画面に即反映
+    const allSyncedParts = Object.keys(csvTableA || {});
+    const targetPart = window.adminActivePart || allSyncedParts[0] || '';
+    if (targetPart && typeof loadAdminProfile === 'function') {
+      await loadAdminProfile(targetPart);
     }
     if (window.activeMaterialCode && typeof loadMaterialMaster === 'function') {
       await loadMaterialMaster(window.activeMaterialCode);
@@ -367,9 +373,9 @@ async function syncFromGasCloud(silent = true) {
     if (!silent) {
       playBuzzerPattern('OK');
       alert(
-        `☁️ Googleドライブ・スプレッドシートから同期が完了しました！\n` +
+        `☁️ 同期が完了しました！\n` +
         `・更新日時: ${nowStr}${modeTag}\n` +
-        `・Aの表: ${countA} 品番 ／ Bの表: ${countB} 品番（生成ステップ品番: ${rebuiltCount} 件）`
+        `・Aの表: ${countA} 品番 ／ Bの表: ${countB} 品番（生成ステップ品番: ${rebuiltCount} 件）${debugText}`
       );
     }
     return true;
@@ -377,7 +383,7 @@ async function syncFromGasCloud(silent = true) {
     console.warn('GAS Sync Pull Error:', err);
     updateGasSyncStatusUI(`⚠️ 受信エラー: ${err.message}`, true);
     if (!silent) {
-      alert(`Googleドライブからの同期に失敗しました。\nURLとGASの「アクセスできるユーザー：全員」および新バージョンデプロイを確認してください。\n詳細: ${err.message}`);
+      alert(`同期に失敗しました。\n詳細: ${err.message}`);
     }
     return false;
   }
